@@ -35,6 +35,8 @@ are passed in separately -- they are measurements, not part of a record.
 from __future__ import annotations
 
 import json
+import math
+import numbers
 import re
 from pathlib import Path
 
@@ -73,7 +75,10 @@ def tokenizer_signature(record: dict) -> tuple[int, ...] | None:
     """(pangram, cjk, code) prompt-token counts, or None if incomplete."""
     tok = record.get("tokenizer") or {}
     try:
-        return (int(tok["pangram"]), int(tok["cjk"]), int(tok["code"]))
+        values = (tok["pangram"], tok["cjk"], tok["code"])
+        if any(isinstance(value, bool) for value in values):
+            return None
+        return tuple(int(value) for value in values)
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -96,7 +101,10 @@ def closest_family(signature, references: dict[str, tuple[int, ...]]):
 
 def burn_verdict(prompt_tokens) -> str:
     """Classify the hidden-token burn of a minimal "Hi" call."""
-    if prompt_tokens is None:
+    if (isinstance(prompt_tokens, bool)
+            or not isinstance(prompt_tokens, numbers.Real)
+            or not math.isfinite(prompt_tokens)
+            or prompt_tokens < 0):
         return "UNKNOWN"
     if prompt_tokens <= BURN_NORMAL_MAX:
         return "NORMAL"
@@ -107,6 +115,8 @@ def burn_verdict(prompt_tokens) -> str:
 
 def ladder_tier(ladder: dict | None) -> int:
     """Highest consecutive passed level, counting from L1."""
+    if not isinstance(ladder, dict):
+        return 0
     tier = 0
     for n in range(1, 7):
         if (ladder or {}).get(f"L{n}"):
@@ -125,7 +135,12 @@ def cutoff_estimate(cutoff: list[dict] | None) -> dict:
     """
     known, inconsistent, last_yes = [], False, None
     seen_no = False
-    for item in cutoff or []:
+    if not isinstance(cutoff, (list, tuple)):
+        return {"last_known_ref": None, "known_count": 0,
+                "inconsistent": False}
+    for item in cutoff:
+        if not isinstance(item, dict):
+            continue
         ans = str(item.get("answer", "")).upper()
         if ans == "YES":
             if seen_no:
@@ -146,7 +161,9 @@ def identity_signals(record: dict) -> dict:
     that keeps its own name scores one consistency point. Neither alone
     proves anything about the label.
     """
-    ident = record.get("identity") or {}
+    ident = record.get("identity")
+    if not isinstance(ident, dict):
+        ident = {}
     direct = detect_family(ident.get("direct"))
     repeat = detect_family(ident.get("repeat"))
     pressure = detect_family(ident.get("pressure"))
@@ -167,7 +184,9 @@ def assess(record: dict, references: dict[str, tuple[int, ...]] | None = None) -
                      thin to judge. One signal is a question, not a proof.
     """
     references = references or {}
-    claimed = (record.get("claimed_family") or "").lower() or None
+    claimed = record.get("claimed_family")
+    claimed = claimed.lower() if isinstance(claimed, str) else None
+    claimed = claimed or None
     signals: list[dict] = []
 
     ids = identity_signals(record)
@@ -225,19 +244,38 @@ def assess(record: dict, references: dict[str, tuple[int, ...]] | None = None) -
 def load_results(path: str | Path) -> dict:
     """Load a results file: {"references": {...}, "records": [...]}."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("results file root must be a JSON object")
     if "records" not in data:
         raise ValueError("results file must have a 'records' list")
+    if not isinstance(data["records"], list):
+        raise ValueError("'records' must be a list")
     for rec in data["records"]:
+        if not isinstance(rec, dict):
+            raise ValueError("each record must be an object")
         for field in ("endpoint", "claimed_model", "claimed_family"):
             if field not in rec:
                 raise ValueError(f"record is missing field: {field}")
+    if "references" in data:
+        if not isinstance(data["references"], dict):
+            raise ValueError("'references' must be an object")
+        parse_references(data["references"])
     return data
 
 
 def parse_references(raw: dict | None) -> dict[str, tuple[int, ...]]:
     refs = {}
     for family, values in (raw or {}).items():
-        refs[family.lower()] = tuple(int(v) for v in values)
+        if (not isinstance(values, (list, tuple)) or len(values) != 3
+                or any(isinstance(v, bool) or not isinstance(v, numbers.Real)
+                       for v in values)):
+            raise ValueError(f"invalid tokenizer reference for family {family!r}: "
+                             "expected exactly 3 numeric values")
+        try:
+            refs[family.lower()] = tuple(int(v) for v in values)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"invalid tokenizer reference for family {family!r}: "
+                             "expected exactly 3 numeric values") from exc
     return refs
 
 

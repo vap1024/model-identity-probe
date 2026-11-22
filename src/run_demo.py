@@ -12,6 +12,7 @@ its label on two independent signals and earns a MISMATCH.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -29,11 +30,15 @@ def main() -> int:
     parser.add_argument("--out", default="")
     args = parser.parse_args()
 
-    data = load_results(args.input)
-    report = render_report(data)
+    try:
+        data = load_results(args.input)
+        report = render_report(data)
+        if args.out:
+            Path(args.out).write_text(report, encoding="utf-8")
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(report, end="")
-    if args.out:
-        Path(args.out).write_text(report, encoding="utf-8")
     # The demo is also a smoke test: the synthetic mismatch must be caught.
     if "endpoint-beta" in report and "MISMATCH" not in report:
         print("demo check failed: synthetic mismatch was not detected", file=sys.stderr)
