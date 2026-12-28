@@ -48,7 +48,7 @@ the scoring rules live in [`src/probe.py`](src/probe.py).
 
 | Verdict | Meaning |
 |---|---|
-| `MATCH` | No independent signal contradicts the claimed family. |
+| `MATCH` | At least one identity/tokenizer signal was compared with the claim and none contradicts it. |
 | `MISMATCH` | **At least two independent signals** (e.g. identity *and* tokenizer) contradict the claimed family. |
 | `INCONCLUSIVE` | Exactly one signal contradicts the claim, or the record is too thin. One signal is a question, not a proof. |
 

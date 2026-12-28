@@ -192,9 +192,14 @@ def exec_check(kind: str, code_text: str) -> tuple[bool, str]:
 
 
 def check_probe(truth: str, text: str | None) -> tuple[bool, str]:
-    """Score one answer. EXEC: truths run the code; others are substring."""
+    """Score one answer. EXEC: truths run the code; others must appear
+    as a whole token, not as a substring of a different answer --
+    "A" inside "Answer: B", "NO" inside "NOT SURE" and "0.05" inside
+    "10.05" are wrong answers that substring matching would pass."""
     if text is None:
         return False, "no answer recorded"
     if truth.startswith("EXEC:"):
         return exec_check(truth[5:].lower(), text)
-    return truth.upper() in text.upper(), text[:60]
+    pattern = (r"(?<![A-Za-z0-9.])" + re.escape(truth)
+               + r"(?![A-Za-z0-9])(?!\.[0-9])")
+    return re.search(pattern, text, re.IGNORECASE) is not None, text[:60]

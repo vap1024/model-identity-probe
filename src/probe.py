@@ -71,16 +71,29 @@ def detect_family(text: str | None) -> str | None:
     return None
 
 
+def _is_token_count(value) -> bool:
+    """A prompt-token count: a finite, non-negative whole number.
+
+    Numeric strings, booleans, fractions and negatives are malformed
+    measurements, not counts to silently coerce -- the same rule
+    parse_references applies to reference signatures.
+    """
+    return (not isinstance(value, bool)
+            and isinstance(value, numbers.Real)
+            and math.isfinite(value)
+            and value >= 0
+            and float(value).is_integer())
+
+
 def tokenizer_signature(record: dict) -> tuple[int, ...] | None:
     """(pangram, cjk, code) prompt-token counts, or None if incomplete."""
     tok = record.get("tokenizer") or {}
-    try:
-        values = (tok["pangram"], tok["cjk"], tok["code"])
-        if any(isinstance(value, bool) for value in values):
-            return None
-        return tuple(int(value) for value in values)
-    except (KeyError, TypeError, ValueError):
+    if not isinstance(tok, dict):
         return None
+    values = (tok.get("pangram"), tok.get("cjk"), tok.get("code"))
+    if not all(_is_token_count(value) for value in values):
+        return None
+    return tuple(int(value) for value in values)
 
 
 def tokenizer_distance(a: tuple[int, ...], b: tuple[int, ...]) -> int:
@@ -119,7 +132,9 @@ def ladder_tier(ladder: dict | None) -> int:
         return 0
     tier = 0
     for n in range(1, 7):
-        if (ladder or {}).get(f"L{n}"):
+        # Only a recorded boolean pass counts: a stray "false" string
+        # or 1 from a hand-edited file must not manufacture a tier.
+        if ladder.get(f"L{n}") is True:
             tier = n
         else:
             break
@@ -141,7 +156,7 @@ def cutoff_estimate(cutoff: list[dict] | None) -> dict:
     for item in cutoff:
         if not isinstance(item, dict):
             continue
-        ans = str(item.get("answer", "")).upper()
+        ans = str(item.get("answer", "")).strip().upper()
         if ans == "YES":
             if seen_no:
                 inconsistent = True
@@ -183,7 +198,8 @@ def assess(record: dict, references: dict[str, tuple[int, ...]] | None = None) -
       INCONCLUSIVE-- exactly one signal contradicts it, or data is too
                      thin to judge. One signal is a question, not a proof.
     """
-    references = references or {}
+    references = {str(fam).lower(): ref
+                  for fam, ref in (references or {}).items()}
     claimed = record.get("claimed_family")
     claimed = claimed.lower() if isinstance(claimed, str) else None
     claimed = claimed or None
@@ -201,14 +217,35 @@ def assess(record: dict, references: dict[str, tuple[int, ...]] | None = None) -
 
     sig = tokenizer_signature(record)
     closest, dist = closest_family(sig, references)
-    if closest and claimed and closest != claimed:
-        signals.append({"signal": "tokenizer_family", "against_claim": True,
-                        "detail": f"tokenizer signature is closest to {closest} "
-                                  f"(distance {dist}), label claims {claimed}"})
-    elif closest and claimed:
-        signals.append({"signal": "tokenizer_family", "against_claim": False,
-                        "detail": f"tokenizer signature is closest to {closest} "
-                                  f"(distance {dist})"})
+    tokenizer_compared = False
+    if closest and claimed:
+        # A tie that includes the claimed family, or a claimed family
+        # with no reference signature to compare against, is not
+        # evidence against the claim: the signature may fit the claim
+        # just as well. Only a strictly closer other family counts.
+        claimed_dist = (tokenizer_distance(sig, references[claimed])
+                        if claimed in references else None)
+        tokenizer_compared = claimed_dist is not None
+        if claimed_dist is not None and claimed_dist > dist:
+            signals.append({"signal": "tokenizer_family", "against_claim": True,
+                            "detail": f"tokenizer signature is closest to {closest} "
+                                      f"(distance {dist}; claimed {claimed} is "
+                                      f"{claimed_dist} away)"})
+        elif claimed_dist is None:
+            signals.append({"signal": "tokenizer_family", "against_claim": False,
+                            "detail": f"tokenizer signature is closest to {closest} "
+                                      f"(distance {dist}), but there is no "
+                                      f"reference signature for claimed {claimed} "
+                                      f"to compare against"})
+        elif closest == claimed:
+            signals.append({"signal": "tokenizer_family", "against_claim": False,
+                            "detail": f"tokenizer signature is closest to "
+                                      f"claimed {claimed} (distance {dist})"})
+        else:
+            signals.append({"signal": "tokenizer_family", "against_claim": False,
+                            "detail": f"tokenizer signature is tied between "
+                                      f"{closest} and claimed {claimed} "
+                                      f"(distance {dist} each)"})
 
     burn = burn_verdict(record.get("burn_prompt_tokens"))
     if burn in ("ELEVATED", "INFLATED"):
@@ -219,7 +256,12 @@ def assess(record: dict, references: dict[str, tuple[int, ...]] | None = None) -
                                   f"warning, not an identity signal"})
 
     against = [s for s in signals if s["against_claim"]]
-    if claimed is None or not signals:
+    # MATCH needs positive evidence: at least one identity/tokenizer
+    # signal that was actually compared with the claim. A burn warning
+    # alone (or no comparable signal at all) is too thin to call a match.
+    compared = (tokenizer_compared
+                or any(s["signal"] == "identity_family" for s in signals))
+    if claimed is None or not compared:
         verdict = "INCONCLUSIVE"
     elif len(against) >= 2:
         verdict = "MISMATCH"
@@ -267,15 +309,11 @@ def parse_references(raw: dict | None) -> dict[str, tuple[int, ...]]:
     refs = {}
     for family, values in (raw or {}).items():
         if (not isinstance(values, (list, tuple)) or len(values) != 3
-                or any(isinstance(v, bool) or not isinstance(v, numbers.Real)
-                       for v in values)):
+                or not all(_is_token_count(v) for v in values)):
             raise ValueError(f"invalid tokenizer reference for family {family!r}: "
-                             "expected exactly 3 numeric values")
-        try:
-            refs[family.lower()] = tuple(int(v) for v in values)
-        except (OverflowError, ValueError) as exc:
-            raise ValueError(f"invalid tokenizer reference for family {family!r}: "
-                             "expected exactly 3 numeric values") from exc
+                             "expected exactly 3 non-negative whole-number "
+                             "token counts")
+        refs[family.lower()] = tuple(int(v) for v in values)
     return refs
 
 

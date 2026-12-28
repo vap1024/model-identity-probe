@@ -80,6 +80,16 @@ class TokenizerTests(unittest.TestCase):
         self.assertIsNone(tokenizer_signature({"tokenizer": {
             "pangram": True, "cjk": 2, "code": 3}}))
 
+    def test_malformed_counts_are_incomplete_not_coerced(self) -> None:
+        # Same rule parse_references applies: strings, fractions,
+        # negatives and non-finite values are not token counts.
+        for bad in ("32", 32.9, -5, float("inf"), float("nan"), None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(tokenizer_signature({"tokenizer": {
+                    "pangram": bad, "cjk": 44, "code": 50}}))
+        self.assertEqual(tokenizer_signature({"tokenizer": {
+            "pangram": 32.0, "cjk": 44, "code": 50}}), (32, 44, 50))
+
 
 class BurnAndLadderTests(unittest.TestCase):
     def test_burn_bands(self) -> None:
@@ -96,6 +106,10 @@ class BurnAndLadderTests(unittest.TestCase):
         self.assertEqual(ladder_tier({"L1": True, "L2": True, "L4": True}), 2)
         self.assertEqual(ladder_tier({}), 0)
         self.assertEqual(ladder_tier(None), 0)
+
+    def test_ladder_only_boolean_pass_counts(self) -> None:
+        self.assertEqual(ladder_tier({"L1": "false", "L2": True}), 0)
+        self.assertEqual(ladder_tier({"L1": 1, "L2": True}), 0)
 
 
 class CutoffTests(unittest.TestCase):
@@ -140,6 +154,32 @@ class VerdictTests(unittest.TestCase):
         rec = record(burn_prompt_tokens=5000)
         self.assertEqual(assess(rec, REFERENCES)["verdict"], "MATCH")
 
+    def test_burn_only_record_is_too_thin_for_match(self) -> None:
+        # No identity and no tokenizer comparison: a burn warning is
+        # not positive evidence that the label is right.
+        rec = {"endpoint": "endpoint-x", "claimed_model": "claimed-x",
+               "claimed_family": "deepseek", "burn_prompt_tokens": 5000}
+        self.assertEqual(assess(rec, REFERENCES)["verdict"], "INCONCLUSIVE")
+
+    def test_tokenizer_tie_with_claim_is_not_against(self) -> None:
+        refs = {"openai": (10, 10, 10), "deepseek": (20, 10, 10)}
+        rec = record(tokenizer={"pangram": 15, "cjk": 10, "code": 10})
+        result = assess(rec, refs)
+        self.assertEqual(
+            [s for s in result["signals"] if s["against_claim"]], [])
+        self.assertEqual(result["verdict"], "MATCH")
+
+    def test_tokenizer_without_claimed_reference_is_not_against(self) -> None:
+        # Closest to openai proves nothing about a claimed family that
+        # has no reference signature to compare against.
+        rec = record(claimed_family="mistral",
+                     identity={"direct": "I am a Mistral model."},
+                     tokenizer={"pangram": 32, "cjk": 44, "code": 50})
+        result = assess(rec, REFERENCES)
+        self.assertEqual(
+            [s for s in result["signals"] if s["against_claim"]], [])
+        self.assertEqual(result["verdict"], "MATCH")
+
     def test_malformed_optional_blocks_are_tolerated(self) -> None:
         malformed_entry = assess(record(cutoff=["bad"]), REFERENCES)
         self.assertEqual(malformed_entry["verdict"], "MATCH")
@@ -165,9 +205,19 @@ class BatteryCheckerTests(unittest.TestCase):
         ok, _ = check_probe("EXEC:fib", "def fib(n):\n    return n")
         self.assertFalse(ok)
 
-    def test_plain_truth_is_substring(self) -> None:
+    def test_plain_truth_exact_answer(self) -> None:
         self.assertTrue(check_probe("1591", "1591")[0])
         self.assertFalse(check_probe("1591", "1592")[0])
+
+    def test_plain_truth_must_be_a_whole_token(self) -> None:
+        # Substring matching passed all of these wrong answers.
+        self.assertFalse(check_probe("A", "Answer: B")[0])
+        self.assertFalse(check_probe("NO", "NOT SURE")[0])
+        self.assertFalse(check_probe("0.05", "10.05")[0])
+        self.assertFalse(check_probe("249", "2490")[0])
+        self.assertTrue(check_probe("A", "A")[0])
+        self.assertTrue(check_probe("0.05", "$0.05")[0])
+        self.assertTrue(check_probe("249", "249.")[0])
 
 
 class DemoTests(unittest.TestCase):
@@ -186,6 +236,8 @@ class DemoTests(unittest.TestCase):
             ({"records": [], "references": {"openai": 32}}, "openai"),
             ({"records": [], "references": {"openai": [32, "x", 50]}}, "openai"),
             ({"records": [], "references": {"openai": [32, 50]}}, "openai"),
+            ({"records": [], "references": {"openai": [32.9, 44, 50]}}, "openai"),
+            ({"records": [], "references": {"openai": [-5, 44, 50]}}, "openai"),
         ]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
